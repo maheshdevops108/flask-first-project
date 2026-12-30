@@ -1,0 +1,190 @@
+﻿name: Flask MongoDB CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  ci-cd:
+    runs-on: ubuntu-latest
+
+    steps:
+      # Stage 1: Checkout
+      - name: Checkout source code
+        id: checkout
+        uses: actions/checkout@v4
+
+      # Stage 2: Install dependencies
+      - name: Set up Python
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        id: install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # Stage 3: Test (gates Build, Push, and Deploy)
+      - name: Run pytest
+        id: test
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+        run: pytest -v
+
+      # Stage 4: Build Docker image tagged with commit SHA
+      - name: Configure AWS credentials
+        id: aws-creds
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        id: build
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          echo "image_uri=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+          echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+      # Stage 5: Push to ECR
+      - name: Push image to Amazon ECR
+        id: push
+        env:
+          IMAGE_URI: ${{ steps.build.outputs.image_uri }}
+        run: docker push $IMAGE_URI
+
+      # Stage 6: Deploy to EC2
+      - name: Deploy container to EC2
+        id: deploy
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script_stop: true
+          script: |
+            set -e
+            aws ecr get-login-password --region ${{ secrets.AWS_REGION }} | docker login --username AWS --password-stdin ${{ steps.login-ecr.outputs.registry }}
+            docker pull ${{ steps.build.outputs.image_uri }}
+            docker stop flask-student-app || true
+            docker rm flask-student-app || true
+            docker run -d \
+              --name flask-student-app \
+              --restart unless-stopped \
+              -p 5000:5000 \
+              -e MONGO_URI="${{ secrets.MONGO_URI }}" \
+              ${{ steps.build.outputs.image_uri }}
+            docker image prune -f
+
+      # Stage 7: Verify (/health deployment gate)
+      - name: Verify deployment via /health
+        id: verify
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script_stop: true
+          script: |
+            set -e
+            echo "Polling http://localhost:5000/health..."
+            for i in $(seq 1 12); do
+              if curl -fsS http://localhost:5000/health | grep -q '"healthy"'; then
+                echo "Health check passed on attempt $i!"
+                exit 0
+              fi
+              echo "Attempt $i/12 failed, retrying in 2s..."
+              sleep 2
+            done
+            echo "ERROR: /health verification failed!"
+            docker logs flask-student-app || true
+            exit 1
+
+      # Identify exact failed stage for failure email
+      - name: Identify failed stage
+        id: stage-check
+        if: failure()
+        run: |
+          if [ "${{ steps.checkout.outcome }}" == "failure" ]; then
+            echo "failed_stage=1. Checkout" >> $GITHUB_OUTPUT
+          elif [ "${{ steps.setup-python.outcome }}" == "failure" ] || [ "${{ steps.install.outcome }}" == "failure" ]; then
+            echo "failed_stage=2. Install Dependencies" >> $GITHUB_OUTPUT
+          elif [ "${{ steps.test.outcome }}" == "failure" ]; then
+            echo "failed_stage=3. Test (pytest)" >> $GITHUB_OUTPUT
+          elif [ "${{ steps.aws-creds.outcome }}" == "failure" ] || [ "${{ steps.login-ecr.outcome }}" == "failure" ] || [ "${{ steps.build.outcome }}" == "failure" ]; then
+            echo "failed_stage=4. Build Docker Image" >> $GITHUB_OUTPUT
+          elif [ "${{ steps.push.outcome }}" == "failure" ]; then
+            echo "failed_stage=5. Push to ECR" >> $GITHUB_OUTPUT
+          elif [ "${{ steps.deploy.outcome }}" == "failure" ]; then
+            echo "failed_stage=6. Deploy to EC2" >> $GITHUB_OUTPUT
+          elif [ "${{ steps.verify.outcome }}" == "failure" ]; then
+            echo "failed_stage=7. Verify (/health check)" >> $GITHUB_OUTPUT
+          else
+            echo "failed_stage=Unknown Stage" >> $GITHUB_OUTPUT
+          fi
+
+      # Stage 8a: Notify on Success
+      - name: Send Success Email Notification
+        if: success()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: https://gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[SUCCESS] Student Registration App Deployed - ${{ github.repository }} (${{ github.ref_name }})"
+          to: ${{ secrets.NOTIFY_EMAIL }}
+          from: "CI/CD Pipeline <${{ secrets.SMTP_USERNAME }}>"
+          body: |
+            DEPLOYMENT SUCCEEDED
+
+            All 8 pipeline stages passed, including MongoDB /health verification on EC2.
+
+            Build & Deployment Summary:
+            - Repository: ${{ github.repository }}
+            - Branch: ${{ github.ref_name }}
+            - Commit SHA: ${{ github.sha }}
+            - Docker Image Tag: ${{ steps.build.outputs.image_tag }}
+            - ECR Image URI: ${{ steps.build.outputs.image_uri }}
+            - EC2 Target: ${{ secrets.EC2_HOST }}
+            - Pipeline Run URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      # Stage 8b: Notify on Failure
+      - name: Send Failure Email Notification
+        if: failure()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: https://gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[FAILURE] Pipeline Broke at ${{ steps.stage-check.outputs.failed_stage }} - ${{ github.repository }}"
+          to: ${{ secrets.NOTIFY_EMAIL }}
+          from: "CI/CD Pipeline <${{ secrets.SMTP_USERNAME }}>"
+          body: |
+            PIPELINE FAILED
+
+            The CI/CD run stopped before completing deployment.
+
+            Failure Summary:
+            - Failed Stage: ${{ steps.stage-check.outputs.failed_stage }}
+            - Repository: ${{ github.repository }}
+            - Branch: ${{ github.ref_name }}
+            - Commit SHA: ${{ github.sha }}
+            - Triggered By: ${{ github.actor }}
+            - Pipeline Logs URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
