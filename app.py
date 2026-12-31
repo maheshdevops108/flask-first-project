@@ -5,7 +5,7 @@ from pymongo import MongoClient
 app = Flask(__name__)
 
 MONGO_URI = os.environ.get("MONGO_URI", "mongodb://localhost:27017/")
-client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=3000)
+client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=10000)
 db = client["student_db"]
 students_collection = db["students"]
 
