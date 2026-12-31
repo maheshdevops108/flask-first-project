@@ -23,3 +23,4 @@ def test_get_item_not_found():
     res = client.get("/items/999")
     assert res.status_code == 404
     assert "error" in res.get_json()
+assert False
