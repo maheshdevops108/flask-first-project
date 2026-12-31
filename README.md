@@ -1,40 +1,90 @@
-﻿# Student Registration System - Automated CI/CD Pipeline
+# Student Registration System — Automated CI/CD Pipeline
 
-End-to-end CI/CD pipeline built with **GitHub Actions**, **Docker**, **Amazon ECR**, **Amazon EC2**, and **MongoDB Atlas**. Every push to main automatically runs pytest, builds and tags a Docker image with the Git commit SHA, pushes it to ECR, deploys it to EC2, verifies MongoDB connectivity via /health, and sends a customized email report.
+An end-to-end CI/CD pipeline built with **GitHub Actions** that automatically tests a Python Flask + MongoDB application, builds and tags a Docker image with the Git commit SHA, pushes it to **Amazon ECR**, deploys it to an **AWS EC2** instance, verifies deployment health via `/health`, and sends customized email notifications on both success and failure.
 
-## 1. Pipeline Stages
-1. Checkout: Pulls the latest source code on push to main.
-2. Install: Installs Python dependencies from requirements.txt.
-3. Test: Executes pytest -v (gates the pipeline - stops immediately if any test fails).
-4. Build: Builds the Docker image tagged with the Git commit SHA.
-5. Push to ECR: Authenticates with AWS and pushes the SHA-tagged image to Amazon ECR.
-6. Deploy to EC2: Connects via SSH, pulls the new image, stops/removes the previous flask-student-app container, and starts the new container with --restart unless-stopped.
-7. Verify: Polls http://localhost:5000/health (which pings MongoDB) as the deployment verification gate.
-8. Notify: Sends a customized [SUCCESS] or [FAILURE] email with build metadata and the exact failed stage if an error occurred.
+---
 
-## 2. Prerequisites (AWS, IAM & MongoDB Setup)
-- MongoDB Atlas: Free M0 cluster (ap-south-1), database user created, and 0.0.0.0/0 enabled under Network Access.
-- Amazon ECR: Private repository flask-first-project in ap-south-1.
-- IAM Role (EC2-ECR-Pull-Role): Attached to EC2 with AmazonEC2ContainerRegistryReadOnly so EC2 pulls images without hardcoded AWS keys.
-- IAM User (github-actions-ecr-user): Programmatic access keys with AmazonEC2ContainerRegistryPowerUser stored in GitHub Secrets.
-- Amazon EC2: Ubuntu 24.04 LTS instance (ap-south-1) with Docker and AWS CLI v2 installed.
-- Security Group Rationale: Port 5000 is open (0.0.0.0/0) so users and evaluators can access the Flask API; port 22 is open so GitHub Actions runners can connect via SSH during deployment.
+## Architecture & Pipeline Flow
 
-## 3. Required GitHub Secrets
-Configured under Settings > Secrets and variables > Actions:
-MONGO_URI, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, ECR_REPOSITORY, EC2_HOST, EC2_USER, EC2_SSH_KEY, SMTP_USERNAME, SMTP_PASSWORD, NOTIFY_EMAIL.
+1. **Trigger**: Automatically runs on every `push` to the `main` branch.
+2. **Checkout & Install**: Pulls the latest source code and installs dependencies from `requirements.txt`.
+3. **Test (`pytest`)**: Runs the automated test suite. Halts the pipeline immediately if any test fails.
+4. **Build (`Docker`)**: Packages the Flask app into a Docker image tagged with the exact `GITHUB_SHA`.
+5. **Push (`Amazon ECR`)**: Authenticates with AWS and pushes the SHA-tagged image to ECR (`ap-south-1`).
+6. **Deploy (`Amazon EC2`)**: Connects to EC2 via SSH, pulls the new image, stops/removes the existing container, and starts the updated container with `--restart unless-stopped`.
+7. **Verify (`/health`)**: Queries the `/health` endpoint (which checks MongoDB connectivity) to confirm the container is healthy before marking the deployment successful.
+8. **Notify (`Email`)**: Sends an HTML/text email detailing the outcome, commit SHA, branch, ECR image tag, EC2 target, pipeline run URL, and the exact failed stage if an error occurred.
 
-## 4. EC2 Deployment Method & Rationale
-The pipeline connects to EC2 over SSH (appleboy/ssh-action) using EC2_SSH_KEY. SSH provides direct execution of docker pull, container replacement, and curl health polling, while script_stop: true ensures any failure immediately stops the workflow and triggers the failure email alert.
+---
 
-## 5. Manual Deployment Reproduction
-1. Run tests: pip install -r requirements.txt && pytest -v
-2. Build & push image:
-   aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin <ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com
-   docker build -t <ACCOUNT_ID>about:sanitized:<TAG> .
-   docker push <ACCOUNT_ID>about:sanitized:<TAG>
-3. SSH into EC2 and run the container:
-   docker pull <ACCOUNT_ID>about:sanitized:<TAG>
-   docker stop flask-student-app || true && docker rm flask-student-app || true
-   docker run -d --name flask-student-app --restart unless-stopped -p 5000:5000 -e MONGO_URI="<MONGO_URI>" <ACCOUNT_ID>about:sanitized:<TAG>
-   curl http://localhost:5000/health
+## 1. AWS Prerequisites
+
+Before running the pipeline, the following AWS resources were provisioned manually:
+
+* **Amazon ECR Repository**: Private repository `flask-first-project` created in `ap-south-1`.
+* **Amazon EC2 Instance**:
+  * **OS**: Ubuntu / Amazon Linux 2023
+  * **Software**: Docker installed, enabled, and running (`sudo systemctl enable --now docker`), with the default user added to the `docker` group.
+  * **IAM Instance Role**: Attached an IAM role with the **`AmazonEC2ContainerRegistryReadOnly`** managed policy so the EC2 instance can pull images from ECR without storing static AWS keys on the server.
+  * **Security Group Rules**:
+    * **Port 22 (SSH)**: Allowed for GitHub Actions runner deployment access.
+    * **Port 5000 (Custom TCP)**: Allowed so users and the deploy-verification step can reach the Flask application and `/health` endpoint.
+
+---
+
+## 2. GitHub Secrets Configuration
+
+All sensitive credentials and environment variables are stored in **Settings → Secrets and variables → Actions** (never committed to the repository):
+
+| Secret Name | Description |
+| :--- | :--- |
+| `AWS_ACCESS_KEY_ID` | IAM user access key with permissions to push images to ECR |
+| `AWS_SECRET_ACCESS_KEY` | IAM user secret key |
+| `AWS_REGION` | AWS region (`ap-south-1`) |
+| `ECR_REPOSITORY` | Name of the ECR repository (`flask-first-project`) |
+| `EC2_HOST` | Public IP address or DNS of the target EC2 instance |
+| `EC2_USER` | SSH username (`ubuntu` or `ec2-user`) |
+| `EC2_SSH_KEY` | Private `.pem` key used to SSH into the EC2 instance |
+| `MONGO_URI` | MongoDB connection string injected into the container at runtime |
+| `SMTP_SERVER` | SMTP host for email notifications (e.g., `https://gmail.com`) |
+| `SMTP_PORT` | SMTP port (e.g., `587` or `465`) |
+| `SMTP_USERNAME` | Email account username |
+| `SMTP_PASSWORD` | Email app password |
+| `ALERT_EMAIL_TO` | Recipient email address for build alerts |
+
+---
+
+## 3. EC2 Connection Method (SSH vs. SSM)
+
+This pipeline connects to the EC2 instance using **SSH** (`appleboy/ssh-action`).
+
+* **Why SSH was chosen**: SSH allows direct, transparent execution of Docker login, pull, stop/remove, and run commands inside a single workflow step without requiring AWS Systems Manager (SSM) Agent setup, SSM-specific IAM instance policies (`AmazonSSMManagedInstanceCore`), or asynchronous command-status polling scripts.
+
+---
+
+## 4. Manual Deployment Guide (Fallback)
+
+If GitHub Actions is unavailable, you can manually deploy a specific commit image from ECR by SSHing into the EC2 instance and running:
+
+```bash
+# 1. Authenticate Docker to Amazon ECR
+aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin 641094029622.dkr.ecr.ap-south-1.amazonaws.com
+
+# 2. Pull the target image by its commit SHA tag
+docker pull 641094029622.dkr.ecr.ap-south-1.amazonaws.com/flask-first-project:<COMMIT_SHA>
+
+# 3. Stop and remove the currently running container (if any)
+docker stop flask-app || true
+docker rm flask-app || true
+
+# 4. Run the new container with auto-restart enabled
+docker run -d \
+  --name flask-app \
+  --restart unless-stopped \
+  -p 5000:5000 \
+  -e MONGO_URI="<YOUR_MONGO_URI>" \
+  641094029622.dkr.ecr.ap-south-1.amazonaws.com/flask-first-project:<COMMIT_SHA>
+
+# 5. Verify the application and MongoDB connection are healthy
+curl -f http://localhost:5000/health
+```
